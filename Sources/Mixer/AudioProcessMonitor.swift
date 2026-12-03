@@ -14,7 +14,8 @@ enum TapTarget: Equatable {
 }
 
 struct AudioApp: Identifiable {
-    // bundle id of the owning app, "exe:<path>" for bundle-less processes, or "pid:<n>" as a last resort
+    // bundle id of the owning app, "<bundle id>#<pid>" for a bundled process no app owns, "exe:<path>" for
+    // bundle-less processes, or "pid:<n>" as a last resort
     let id: String
     let name: String
     let icon: NSImage?
@@ -162,7 +163,9 @@ final class AudioProcessMonitor {
             if let system = Self.systemProcesses[bundleID] {
                 return Owner(id: bundleID, name: system.name, icon: NSImage(systemSymbolName: system.symbol, accessibilityDescription: system.name))
             }
-            return Owner(id: bundleID, name: processName(pid) ?? bundleID, icon: nil)
+            // * no app owns this process, so its bundle id may be one shared across apps (com.apple.WebKit.GPU);
+            // the pid in the id keeps it a row of its own that never claims the bundle id for its tap
+            return Owner(id: "\(bundleID)#\(pid)", name: processName(pid) ?? bundleID, icon: nil)
         }
         // no bundle at all (wine, java, afplay): group every process of the same binary
         if let path = executablePath(pid) {
