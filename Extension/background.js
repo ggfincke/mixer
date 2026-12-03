@@ -1,22 +1,41 @@
 // Extension/background.js
 // keeps a native port to mixer open, reports audible tabs & applies its mute/volume commands
 
+// * must match BrowserSetup.hostName in Sources/Mixer/BrowserSetup.swift
 const HOST = "com.ggfincke.mixer";
-const RETRY_INTERVAL = 5000;
+const SNAPSHOT_DELAY_MS = 100;
+const RETRY_BASE_MS = 5000;
+const RETRY_MAX_MS = 180000;
+// a relay that can't reach mixer exits at once, so a port that outlives this was a real connection
+const STABLE_CONNECTION_MS = 5000;
 
 let port = null;
-let lastAttempt = 0;
+let snapshotTimer = null;
+// multipliers applied per tab, keyed by tab id; a missing tab is at 1
+let volumes = {};
+// consecutive failed connections & the earliest time worth trying again
+let reconnect = { failures: 0, retryAt: 0 };
 
-// multipliers applied per tab; session storage survives service worker restarts, not browser restarts
-async function storedVolumes() {
-  return (await chrome.storage.session.get("volumes")).volumes ?? {};
+// session storage survives service worker restarts, not browser restarts; read once per worker start
+const loaded = chrome.storage.session.get(["volumes", "reconnect"]).then(
+  (stored) => {
+    volumes = stored.volumes ?? volumes;
+    reconnect = stored.reconnect ?? reconnect;
+  },
+  () => {},
+);
+
+// * writes are chained so they land in order, each one carrying the state as of when it runs
+let lastWrite = Promise.resolve();
+function persist() {
+  lastWrite = lastWrite.then(() => chrome.storage.session.set({ volumes, reconnect })).catch(() => {});
 }
 
-async function storeVolume(tabId, volume) {
-  const volumes = await storedVolumes();
+// ! call only after `loaded` resolves, or the stored map replaces this change
+function setStoredVolume(tabId, volume) {
   if (volume === 1) delete volumes[tabId];
   else volumes[tabId] = volume;
-  await chrome.storage.session.set({ volumes });
+  persist();
 }
 
 function host(url) {
@@ -27,24 +46,42 @@ function host(url) {
   }
 }
 
-// mixer not running makes the relay exit immediately, so attempts are rate limited
-function ensureConnected() {
-  if (port || Date.now() - lastAttempt < RETRY_INTERVAL) return;
-  lastAttempt = Date.now();
+// mixer not running makes the relay exit immediately, so each failure doubles the wait up to the max
+function scheduleRetry(lifetime) {
+  const failures = lifetime < STABLE_CONNECTION_MS ? reconnect.failures + 1 : 0;
+  reconnect = { failures, retryAt: Date.now() + Math.min(RETRY_BASE_MS * 2 ** failures, RETRY_MAX_MS) };
+  persist();
+}
+
+async function ensureConnected() {
+  await loaded;
+  if (port || Date.now() < reconnect.retryAt) return;
+  const openedAt = Date.now();
   const candidate = chrome.runtime.connectNative(HOST);
   candidate.onMessage.addListener(onCommand);
   candidate.onDisconnect.addListener(() => {
     void chrome.runtime.lastError;
     if (port === candidate) port = null;
+    scheduleRetry(Date.now() - openedAt);
   });
   port = candidate;
-  snapshot();
+  scheduleSnapshot();
+}
+
+// bursts of tab events & volume commands collapse into one snapshot, sent after the delay
+// so it carries the final state
+function scheduleSnapshot() {
+  if (snapshotTimer !== null) return;
+  snapshotTimer = setTimeout(() => {
+    snapshotTimer = null;
+    sendSnapshot();
+  }, SNAPSHOT_DELAY_MS);
 }
 
 // full list every time: audible tabs, plus ones we've muted or adjusted so they don't vanish
-async function snapshot() {
+async function sendSnapshot() {
+  await loaded;
   if (!port) return;
-  const volumes = await storedVolumes();
   const tabs = await chrome.tabs.query({});
   const listed = tabs.filter(
     (tab) =>
@@ -53,16 +90,16 @@ async function snapshot() {
       volumes[tab.id] !== undefined,
   );
   try {
-    port.postMessage({
+    port?.postMessage({
       type: "tabs",
       tabs: listed.map((tab) => ({
         id: tab.id,
         title: tab.title ?? "",
         host: host(tab.url),
         favIconUrl: tab.favIconUrl ?? null,
-        audible: Boolean(tab.audible),
         muted: Boolean(tab.mutedInfo?.muted),
         volume: volumes[tab.id] ?? 1,
+        incognito: tab.incognito,
       })),
     });
   } catch {
@@ -70,16 +107,23 @@ async function snapshot() {
   }
 }
 
-async function applyVolume(tabId, volume, frameIds) {
+// pushes the tab's current multiplier into one frame, or every frame when frameId is omitted
+async function applyVolume(tabId, frameId) {
   try {
     await chrome.scripting.executeScript({
-      target: frameIds ? { tabId, frameIds } : { tabId, allFrames: true },
+      target: frameId === undefined ? { tabId, allFrames: true } : { tabId, frameIds: [frameId] },
       world: "MAIN",
-      func: (value) => window.__mixer?.setVolume(value),
-      args: [volume],
+      injectImmediately: true,
+      // a frame that just committed may not have run inject.js yet, so the value is left
+      // where inject.js looks for it on startup
+      func: (value) => {
+        if (window.__mixer) window.__mixer.setVolume(value);
+        else Object.defineProperty(window, "__mixerPending", { value, configurable: true });
+      },
+      args: [volumes[tabId] ?? 1],
     });
   } catch {
-    // chrome:// pages & the web store can't be scripted
+    // chrome:// pages & the web store can't be scripted, & the frame may be gone already
   }
 }
 
@@ -91,28 +135,43 @@ async function onCommand(message) {
       // tab already closed
     }
   } else if (message.type === "volume") {
-    await storeVolume(message.tabId, message.volume);
-    await applyVolume(message.tabId, message.volume);
-    snapshot();
+    await loaded;
+    setStoredVolume(message.tabId, message.volume);
+    applyVolume(message.tabId);
+    scheduleSnapshot();
   }
 }
 
-chrome.tabs.onUpdated.addListener(async (tabId, change) => {
+chrome.tabs.onUpdated.addListener((tabId, change) => {
   const relevant = ["audible", "mutedInfo", "title", "url", "favIconUrl"].some((key) => key in change);
   if (!relevant && change.status !== "complete") return;
   ensureConnected();
-  snapshot();
+  scheduleSnapshot();
 });
 
-// page scripts reset on navigation, so re-apply the tab's multiplier to each frame as it finishes loading
-chrome.webNavigation.onCompleted.addListener(async ({ tabId, frameId }) => {
-  const volume = (await storedVolumes())[tabId];
-  if (volume !== undefined) applyVolume(tabId, volume, [frameId]);
+// page scripts reset on navigation, so re-apply the tab's multiplier to each frame as soon as
+// its new document commits, before early autoplay can start at full volume
+chrome.webNavigation.onCommitted.addListener(async ({ tabId, frameId }) => {
+  await loaded;
+  if (volumes[tabId] !== undefined) applyVolume(tabId, frameId);
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  await storeVolume(tabId, 1);
-  snapshot();
+  await loaded;
+  setStoredVolume(tabId, 1);
+  scheduleSnapshot();
+});
+
+// a prerendered or restored tab takes over under a new id; its multiplier follows it
+chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
+  await loaded;
+  const volume = volumes[removedTabId];
+  if (volume !== undefined) {
+    setStoredVolume(removedTabId, 1);
+    setStoredVolume(addedTabId, volume);
+    applyVolume(addedTabId);
+  }
+  scheduleSnapshot();
 });
 
 // pages open before the extension loaded never got inject.js
