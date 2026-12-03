@@ -8,7 +8,8 @@ let package = Package(
     name: "Mixer",
     platforms: [.macOS(.v15)],
     targets: [
-        .executableTarget(name: "Mixer"),
-        .executableTarget(name: "MixerBrowserHost"),
+        .target(name: "MixerWire"),
+        .executableTarget(name: "Mixer", dependencies: ["MixerWire"]),
+        .executableTarget(name: "MixerBrowserHost", dependencies: ["MixerWire"]),
     ]
 )

@@ -3,10 +3,7 @@
 
 import AppKit
 import Foundation
-
-// * must match BrowserTabs.socketURL in Sources/Mixer/BrowserTabs.swift
-let socketPath = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Application Support/Mixer/browser.sock").path
+import MixerWire
 
 // the browser spawned us, so the nearest regular app up the parent chain is the one to report
 func browserBundleID() -> String? {
@@ -28,34 +25,11 @@ func connectToMixer() -> Int32? {
     guard fd >= 0 else { return nil }
     var one: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-
-    var address = sockaddr_un()
-    address.sun_family = sa_family_t(AF_UNIX)
-    let path = socketPath.utf8CString
-    guard path.count <= MemoryLayout.size(ofValue: address.sun_path) else { return nil }
-    withUnsafeMutableBytes(of: &address.sun_path) { buffer in
-        path.withUnsafeBytes { buffer.copyMemory(from: $0) }
-    }
-    let status = withUnsafePointer(to: &address) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-        }
-    }
-    guard status == 0 else {
+    guard withSocketAddress(socketURL.path, { connect(fd, $0, $1) }) == 0 else {
         close(fd)
         return nil
     }
     return fd
-}
-
-func writeAll(_ fd: Int32, _ data: Data) -> Bool {
-    var offset = 0
-    while offset < data.count {
-        let written = data.withUnsafeBytes { write(fd, $0.baseAddress! + offset, data.count - offset) }
-        guard written > 0 else { return false }
-        offset += written
-    }
-    return true
 }
 
 func readExactly(_ handle: FileHandle, _ count: Int) -> Data? {
@@ -92,14 +66,13 @@ var pending = Data()
 var buffer = [UInt8](repeating: 0, count: 65536)
 while true {
     let count = read(socketFD, &buffer, buffer.count)
+    // a signal isn't a hangup
+    if count < 0, errno == EINTR { continue }
     guard count > 0 else { break }
     pending.append(contentsOf: buffer[0 ..< count])
-    while let newline = pending.firstIndex(of: 0x0A) {
-        let line = pending[pending.startIndex ..< newline]
+    for line in pending.popLines() {
         var length = UInt32(line.count).littleEndian
-        let frame = Data(bytes: &length, count: 4) + line
-        pending.removeSubrange(pending.startIndex ... newline)
-        try? output.write(contentsOf: frame)
+        try? output.write(contentsOf: Data(bytes: &length, count: 4) + line)
     }
 }
 exit(0)
