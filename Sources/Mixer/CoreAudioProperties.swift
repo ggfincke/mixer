@@ -3,6 +3,7 @@
 
 import CoreAudio
 import Foundation
+import Synchronization
 
 struct CoreAudioError: Error, CustomStringConvertible {
     let status: OSStatus
@@ -76,11 +77,31 @@ extension AudioObjectPropertySelector {
     }
 }
 
-// Registers a property listener on the main queue for as long as the instance is alive.
+/// Registers a property listener that runs on the main actor for as long as the instance is alive.
 final class PropertyListener {
+    private struct Registry {
+        var nextToken: UInt = 1
+        var handlers: [UInt: @MainActor () -> Void] = [:]
+    }
+
+    // * the hal is handed a token, never a pointer, so a callback racing deinit finds no handler, not freed memory
+    private static let registry = Mutex(Registry())
+
+    // the c api removes by function + client data. the block api can't remove from swift: each call
+    // bridges the closure to a new block object, which the hal never matches
+    private static let proc: AudioObjectPropertyListenerProc = { _, _, _, clientData in
+        let token = UInt(bitPattern: clientData)
+        // the hal calls this on its own thread; a hop already queued when deinit runs finds nothing & drops
+        DispatchQueue.main.async {
+            let handler = registry.withLock { $0.handlers[token] }
+            MainActor.assumeIsolated { handler?() }
+        }
+        return noErr
+    }
+
     private let object: AudioObjectID
     private var address: AudioObjectPropertyAddress
-    private let block: AudioObjectPropertyListenerBlock
+    private let token: UInt
 
     init(
         _ object: AudioObjectID,
@@ -90,11 +111,17 @@ final class PropertyListener {
     ) {
         self.object = object
         address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
-        block = { _, _ in MainActor.assumeIsolated { handler() } }
-        AudioObjectAddPropertyListenerBlock(object, &address, .main, block)
+        token = Self.registry.withLock { registry in
+            defer { registry.nextToken += 1 }
+            registry.handlers[registry.nextToken] = handler
+            return registry.nextToken
+        }
+        AudioObjectAddPropertyListener(object, &address, Self.proc, UnsafeMutableRawPointer(bitPattern: token))
     }
 
     deinit {
-        AudioObjectRemovePropertyListenerBlock(object, &address, .main, block)
+        AudioObjectRemovePropertyListener(object, &address, Self.proc, UnsafeMutableRawPointer(bitPattern: token))
+        // the handler is released after the lock drops, in case freeing its captures tears down another listener
+        _ = Self.registry.withLock { $0.handlers.removeValue(forKey: token) }
     }
 }

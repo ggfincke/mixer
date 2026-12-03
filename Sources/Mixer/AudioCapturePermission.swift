@@ -12,8 +12,9 @@ enum AudioCapturePermission {
         case unknown
     }
 
-    private typealias PreflightFunction = @convention(c) (CFString, CFDictionary?) -> Int
-    private typealias RequestFunction = @convention(c) (CFString, CFDictionary?, @convention(block) (Bool) -> Void) -> Void
+    private typealias PreflightFunction = @convention(c) (CFString, CFDictionary?) -> Int32
+    // ! tcc copies the block & calls it after the prompt, so it must be @escaping or swift hands over a stack block
+    private typealias RequestFunction = @convention(c) (CFString, CFDictionary?, @escaping @convention(block) (Bool) -> Void) -> Void
 
     private static let service = "kTCCServiceAudioCapture"
     private nonisolated(unsafe) static let tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC", RTLD_NOW)
@@ -30,7 +31,8 @@ enum AudioCapturePermission {
     @MainActor
     static func request(_ completion: @escaping @MainActor (Bool) -> Void) {
         guard let symbol = dlsym(tcc, "TCCAccessRequest") else {
-            completion(false)
+            // async like the real answer, so a caller is never re-entered from inside its own request
+            Task { @MainActor in completion(false) }
             return
         }
         unsafeBitCast(symbol, to: RequestFunction.self)(service as CFString, nil) { granted in
