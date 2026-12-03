@@ -66,6 +66,8 @@ var pending = Data()
 var buffer = [UInt8](repeating: 0, count: 65536)
 while true {
     let count = read(socketFD, &buffer, buffer.count)
+    // a signal isn't a hangup
+    if count < 0, errno == EINTR { continue }
     guard count > 0 else { break }
     pending.append(contentsOf: buffer[0 ..< count])
     for line in pending.popLines() {
