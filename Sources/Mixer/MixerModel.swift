@@ -16,6 +16,13 @@ struct AppSettings: Codable, Equatable {
     var isDefault: Bool { self == AppSettings() }
 }
 
+// what one app's tap should capture, where it replays & how loud
+private struct TapPlan {
+    let target: TapTarget
+    let deviceUID: String
+    let gain: Float
+}
+
 @MainActor
 @Observable
 final class MixerModel {
@@ -37,9 +44,14 @@ final class MixerModel {
     @ObservationIgnored private var ownOutputs: [String: String] = [:]
     // one per process of every app w/ settings: an app that moves outputs on its own has to be replanned
     @ObservationIgnored private var outputListeners: [AudioObjectID: PropertyListener] = [:]
+    // apps whose slider is mid-drag
+    @ObservationIgnored private var adjusting: Set<String> = []
     @ObservationIgnored private var requestingPermission = false
 
     private static let settingsKey = "appSettings"
+    // 10 ms each: how long a replaced tap waits for a successor whose io hasn't started, which it won't
+    // until the app next makes sound
+    private static let handoverPolls = 200
 
     init() {
         settings = UserDefaults.standard.data(forKey: Self.settingsKey)
@@ -104,6 +116,16 @@ final class MixerModel {
         reconcile()
     }
 
+    // a slider drag in progress keeps its tap through the 100% snap, where it would otherwise be dropped
+    // & rebuilt a moment later
+    func setAdjusting(_ isAdjusting: Bool, _ app: AudioApp) {
+        if isAdjusting {
+            adjusting.insert(app.id)
+        } else if adjusting.remove(app.id) != nil {
+            reconcile()
+        }
+    }
+
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
             if enabled {
@@ -126,12 +148,15 @@ final class MixerModel {
         return outputs.defaultUID
     }
 
-    // the output an app should play to (its saved device when connected, otherwise wherever it already
-    // plays), or nil when that's 100% on its own output & it needs no tap
-    private func tapOutput(for app: AudioApp, _ appSettings: AppSettings) -> String? {
+    // the tap an app needs: its saved device when connected, otherwise wherever it already plays. nil
+    // when that comes to 100% on its own output, so it plays natively
+    private func plan(for app: AudioApp) -> TapPlan? {
+        let appSettings = settings(for: app)
         guard let native = nativeOutput(of: app) else { return nil }
         let device = appSettings.outputUID.flatMap { outputs.contains(uid: $0) ? $0 : nil } ?? native
-        return appSettings.gain != 1 || device != native ? device : nil
+        let held = adjusting.contains(app.id) && taps[app.id] != nil
+        guard appSettings.gain != 1 || device != native || held else { return nil }
+        return TapPlan(target: app.tapTarget, deviceUID: device, gain: appSettings.gain)
     }
 
     private func watchOutputs(of processObjects: Set<AudioObjectID>) {
@@ -146,46 +171,67 @@ final class MixerModel {
     // * an app only gets a tap while it differs from "100% on the output it already plays to"; untouched
     // apps are skipped outright & play natively
     private func reconcile() {
-        var wanted: [(AudioApp, AppSettings, String)] = []
+        var plans: [String: TapPlan] = [:]
         var watched = Set<AudioObjectID>()
-        for app in processes.apps {
-            guard let appSettings = settings[app.id] else { continue }
+        for app in processes.apps where settings[app.id] != nil || adjusting.contains(app.id) {
             watched.formUnion(app.processObjects)
-            if let device = tapOutput(for: app, appSettings) {
-                wanted.append((app, appSettings, device))
-            }
+            plans[app.id] = plan(for: app)
         }
         watchOutputs(of: watched)
         let liveIDs = Set(processes.apps.map(\.id))
         ownOutputs = ownOutputs.filter { liveIDs.contains($0.key) }
 
-        if !wanted.isEmpty, !ensurePermission() {
-            wanted = []
+        if !plans.isEmpty, !ensurePermission() {
+            plans = [:]
         }
 
-        let wantedIDs = Set(wanted.map(\.0.id))
-        for (id, tap) in taps where !wantedIDs.contains(id) {
+        for (id, tap) in taps where plans[id] == nil {
             tap.stop()
             taps[id] = nil
         }
-
-        for (app, appSettings, device) in wanted {
-            if let tap = taps[app.id], tap.target == app.tapTarget, tap.deviceUID == device {
-                tap.gain.set(appSettings.gain)
-                continue
-            }
-            // stop before restarting: two live taps on one process would both play
-            taps[app.id]?.stop()
-            taps[app.id] = nil
-            do {
-                taps[app.id] = try AppTap(target: app.tapTarget, deviceUID: device, gain: appSettings.gain)
-                tapErrors[app.id] = nil
-            } catch {
-                tapErrors[app.id] = "\(error)"
-                NSLog("Mixer: tap for \(app.id) failed: \(error)")
-            }
+        for (id, plan) in plans {
+            apply(plan, to: id)
         }
-        tapErrors = tapErrors.filter { wantedIDs.contains($0.key) }
+        for id in tapErrors.keys where plans[id] == nil {
+            tapErrors[id] = nil
+        }
+    }
+
+    // moves one app's tap onto its plan w/o the app ever playing untapped (i.e. at 100%) in between
+    private func apply(_ plan: TapPlan, to id: String) {
+        let current = taps[id]
+        if let current, current.deviceUID == plan.deviceUID {
+            current.gain.set(plan.gain)
+            // same output: repoint the live tap in place rather than build another one
+            if current.target == plan.target || (try? current.retarget(plan.target)) != nil { return }
+        }
+        do {
+            let replacement = try AppTap(target: plan.target, deviceUID: plan.deviceUID, gain: plan.gain)
+            taps[id] = replacement
+            tapErrors[id] = nil
+            if let current {
+                retire(current, replacedBy: replacement)
+            }
+        } catch {
+            current?.stop()
+            taps[id] = nil
+            tapErrors[id] = "\(error)"
+            NSLog("Mixer: tap for \(id) failed: \(error)")
+        }
+    }
+
+    // * a replaced tap stays up until its successor has taken over: a new tap's io needs tens of ms to
+    // start, & stopping the old one first would let the app through at full volume. the two overlap briefly
+    private func retire(_ old: AppTap, replacedBy replacement: AppTap) {
+        Task {
+            var polls = 0
+            while !replacement.hasTakenOver, polls < Self.handoverPolls {
+                try? await Task.sleep(for: .milliseconds(10))
+                polls += 1
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+            old.stop()
+        }
     }
 
     // returns true once audio capture is granted; kicks off the system prompt the first time

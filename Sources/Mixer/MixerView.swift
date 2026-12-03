@@ -114,7 +114,7 @@ private struct AppRow: View {
                     .buttonStyle(.borderless)
                     .help(settings.muted ? "Unmute" : "Mute")
 
-                    Slider(value: volume, in: 0 ... 2)
+                    Slider(value: volume, in: 0 ... 2) { model.setAdjusting($0, app) }
                         .controlSize(.small)
                         .disabled(settings.muted)
 

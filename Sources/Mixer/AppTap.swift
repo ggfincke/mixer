@@ -5,9 +5,10 @@ import CoreAudio
 import Foundation
 import Synchronization
 
-// Gain shared between the main thread (writer) and the realtime io thread (reader).
+/// Gain shared between the main thread (writer) and the realtime io thread (reader).
 final class GainControl: @unchecked Sendable {
     private let target: Atomic<UInt32>
+    private let rendered = Atomic<Bool>(false)
     // only touched on the io thread
     private var current: Float
 
@@ -16,12 +17,16 @@ final class GainControl: @unchecked Sendable {
         current = initial
     }
 
+    // true once the io thread has pulled a buffer, i.e. the tap is really being read
+    var hasRendered: Bool { rendered.load(ordering: .relaxed) }
+
     func set(_ gain: Float) {
         target.store(gain.bitPattern, ordering: .relaxed)
     }
 
     // returns the ramp for the next buffer so gain changes don't click
     fileprivate func nextRamp() -> (start: Float, end: Float) {
+        rendered.store(true, ordering: .relaxed)
         let end = Float(bitPattern: target.load(ordering: .relaxed))
         defer { current = end }
         return (current, end)
@@ -30,46 +35,83 @@ final class GainControl: @unchecked Sendable {
 
 @MainActor
 final class AppTap {
-    let target: TapTarget
+    private(set) var target: TapTarget
     let deviceUID: String
     let gain: GainControl
 
+    // kept so the live tap can be repointed by editing this & setting it again
+    private let description: CATapDescription
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
+
+    // true once this tap is what silences the app (its io is running), or it has been stopped; until
+    // then a tap it replaces has to stay up
+    var hasTakenOver: Bool { tapID == kAudioObjectUnknown || gain.hasRendered }
 
     init(target: TapTarget, deviceUID: String, gain initialGain: Float) throws {
         self.target = target
         self.deviceUID = deviceUID
         gain = GainControl(initialGain)
+        description = Self.makeDescription(target: target)
         do {
-            try start()
+            try check(AudioHardwareCreateProcessTap(description, &tapID), "create process tap")
+            try startPlayback()
         } catch {
             stop()
             throw error
         }
     }
 
-    private func start() throws {
-        // * mutedWhenTapped silences the app's own output only while we read the tap, so a crash restores it
-        let description: CATapDescription
-        switch target {
-        case let .processes(objects):
-            description = CATapDescription(stereoMixdownOfProcesses: objects)
-        case let .bundleIDs(bundleIDs):
-            description = CATapDescription(stereoMixdownOfProcesses: [])
-            if #available(macOS 26, *) {
-                description.bundleIDs = bundleIDs
-            }
-        }
-        if #available(macOS 26, *) {
-            description.isProcessRestoreEnabled = true
-        }
+    private static func makeDescription(target: TapTarget) -> CATapDescription {
+        let description = CATapDescription(stereoMixdownOfProcesses: [])
         description.name = "Mixer"
         description.isPrivate = true
+        // * mutedWhenTapped silences the app's own output only while we read the tap, so a crash restores it
         description.muteBehavior = .mutedWhenTapped
-        try check(AudioHardwareCreateProcessTap(description, &tapID), "create process tap")
+        point(description, at: target)
+        return description
+    }
 
+    private static func point(_ description: CATapDescription, at target: TapTarget) {
+        switch target {
+        case let .processes(objects):
+            description.processes = objects
+            if #available(macOS 26, *) {
+                description.bundleIDs = []
+                // restore re-adds processes by bundle id, which a process list exists to avoid; it's on
+                // by default, so it has to be turned off
+                description.isProcessRestoreEnabled = false
+            }
+        case let .bundleIDs(bundleIDs):
+            description.processes = []
+            if #available(macOS 26, *) {
+                description.bundleIDs = bundleIDs
+                description.isProcessRestoreEnabled = true
+            }
+        }
+    }
+
+    /// Repoints the live tap at a new target in place, so the app stays muted and its io keeps running.
+    ///
+    /// When this throws the tap is in an unknown state and the caller should replace it.
+    func retarget(_ newTarget: TapTarget) throws {
+        Self.point(description, at: newTarget)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyDescription,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var reference = description
+        let status = withUnsafePointer(to: &reference) {
+            AudioObjectSetPropertyData(tapID, &address, 0, nil, UInt32(MemoryLayout<CATapDescription>.size), $0)
+        }
+        try check(status, "retarget process tap")
+        target = newTarget
+    }
+
+    // the private aggregate that pairs the tap w/ the output device, plus the io proc that replays it
+    private func startPlayback() throws {
         let aggregate: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Mixer",
             kAudioAggregateDeviceUIDKey: OutputDevices.aggregateUIDPrefix + UUID().uuidString,
