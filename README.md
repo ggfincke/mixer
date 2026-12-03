@@ -53,6 +53,8 @@ Chromium browsers (Chrome, Brave, Edge, Arc, Vivaldi) can expand into their audi
 1. In Mixer's gear menu choose **Set Up Browser Extension…**. Mixer writes a native-messaging manifest for each installed Chromium browser and reveals the extension folder in Finder.
 2. In the browser open `chrome://extensions`, turn on Developer mode, click **Load unpacked**, and pick that folder. Repeat the setup step after reinstalling Mixer.
 
+The browser loads the extension from inside `~/Applications/Mixer.app`, which `scripts/build-app.sh --install` replaces. After an install, click the reload button on the Mixer card in `chrome://extensions` so the browser picks up the new copy.
+
 Tab mute uses the browser's own mute. Tab volume scales the page's audio and video elements, so it works on YouTube and most media sites but not on pages that use Web Audio directly (games, some players); those still mute. Tab volume is remembered per site; tab mute is not. Tabs can't be boosted above 100%.
 
 ## License
