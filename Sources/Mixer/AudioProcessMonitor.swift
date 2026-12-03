@@ -14,8 +14,7 @@ enum TapTarget: Equatable {
 }
 
 struct AudioApp: Identifiable {
-    // bundle id of the owning app, "<bundle id>#<pid>" for a bundled process no app owns, "exe:<path>" for
-    // bundle-less processes, or "pid:<n>" as a last resort
+    // bundle id of the owning app, "exe:<path>" for bundle-less processes, or "pid:<n>" as a last resort
     let id: String
     let name: String
     let icon: NSImage?
@@ -70,6 +69,9 @@ final class AudioProcessMonitor {
         let id: String
         let name: String
         let icon: NSImage?
+        // false when no app owns the process: its bundle id may be shared across apps (com.apple.WebKit.GPU),
+        // so a bundle-id tap would capture every app using it
+        var claimsBundleIDs = true
     }
 
     init() {
@@ -120,7 +122,7 @@ final class AudioProcessMonitor {
             app.isPlaying = app.isPlaying || running
             // an electron app shipping the stock com.github.Electron.helper id lands here on purpose: that id
             // is shared across apps, so tapping it would capture all of them
-            if let bundleID, bundleID == owner.id || bundleID.hasPrefix(owner.id + ".") {
+            if owner.claimsBundleIDs, let bundleID, bundleID == owner.id || bundleID.hasPrefix(owner.id + ".") {
                 app.ownedBundleIDs?.insert(bundleID)
             } else {
                 app.ownedBundleIDs = nil
@@ -187,9 +189,8 @@ final class AudioProcessMonitor {
             if let system = Self.systemProcesses[bundleID] {
                 return Owner(id: bundleID, name: system.name, icon: NSImage(systemSymbolName: system.symbol, accessibilityDescription: system.name))
             }
-            // * no app owns this process, so its bundle id may be one shared across apps (com.apple.WebKit.GPU);
-            // the pid in the id keeps it a row of its own that never claims the bundle id for its tap
-            return Owner(id: "\(bundleID)#\(pid)", name: processName(pid) ?? bundleID, icon: nil)
+            // the id stays the bundle id so saved settings & now playing still match; only the tap narrows
+            return Owner(id: bundleID, name: processName(pid) ?? bundleID, icon: nil, claimsBundleIDs: false)
         }
         // no bundle at all (wine, java, afplay): group every process of the same binary
         if let path = executablePath(pid) {
