@@ -6,7 +6,7 @@ import CoreAudio
 import Darwin
 import Observation
 
-// What a tap captures for one app.
+/// What a tap captures for one app.
 enum TapTarget: Equatable {
     // matched by the hal, including processes that start after the tap (macOS 26+)
     case bundleIDs([String])
