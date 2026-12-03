@@ -45,10 +45,13 @@ final class AudioProcessMonitor {
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored private var listListener: PropertyListener?
     @ObservationIgnored private var runningListeners: [AudioObjectID: PropertyListener] = [:]
+    // pid & bundle id (nil for bundle-less processes) are fixed for a process object's life, so they're read once
+    @ObservationIgnored private var identities: [AudioObjectID: (pid: pid_t, bundleID: String?)] = [:]
     @ObservationIgnored private var owners: [pid_t: Owner] = [:]
     // last time each app had output running; drives the linger window
     @ObservationIgnored private var lastHeard: [String: Date] = [:]
     @ObservationIgnored private var lingerTimer: Task<Void, Never>?
+    @ObservationIgnored private var refreshQueued = false
 
     private static let linger: TimeInterval = 5
 
@@ -70,29 +73,42 @@ final class AudioProcessMonitor {
     }
 
     init() {
-        listListener = PropertyListener(.system, kAudioHardwarePropertyProcessObjectList) { [weak self] in self?.refresh() }
+        listListener = PropertyListener(.system, kAudioHardwarePropertyProcessObjectList) { [weak self] in
+            self?.setNeedsRefresh()
+        }
         refresh()
     }
 
-    func refresh() {
+    // listener callbacks come in bursts (one per process object as audio starts or stops), so every callback
+    // already on the main queue shares the one pass that runs after them
+    private func setNeedsRefresh() {
+        guard !refreshQueued else { return }
+        refreshQueued = true
+        Task { [weak self] in
+            self?.refreshQueued = false
+            self?.refresh()
+        }
+    }
+
+    private func refresh() {
         let objects = (try? AudioObjectID.system.readObjectIDs(kAudioHardwarePropertyProcessObjectList)) ?? []
         let live = Set(objects)
         let now = Date()
 
         for object in objects where runningListeners[object] == nil {
             runningListeners[object] = PropertyListener(object, kAudioProcessPropertyIsRunningOutput) { [weak self] in
-                self?.refresh()
+                self?.setNeedsRefresh()
             }
         }
         for object in runningListeners.keys where !live.contains(object) {
             runningListeners[object] = nil
+            identities[object] = nil
         }
 
         var grouped: [String: AudioApp] = [:]
         var seenPIDs = Set<pid_t>()
         for object in objects {
-            guard let pid = try? object.read(kAudioProcessPropertyPID, as: pid_t.self), pid > 0, pid != getpid() else { continue }
-            let bundleID = (try? object.readString(kAudioProcessPropertyBundleID)).flatMap { $0.isEmpty ? nil : $0 }
+            guard let (pid, bundleID) = identity(of: object), pid > 0, pid != getpid() else { continue }
             if let bundleID, Self.hiddenBundleIDs.contains(bundleID) { continue }
             seenPIDs.insert(pid)
             let owner = owners[pid] ?? resolveOwner(of: pid, bundleID: bundleID)
@@ -136,6 +152,14 @@ final class AudioProcessMonitor {
             }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         onChange?()
+    }
+
+    private func identity(of object: AudioObjectID) -> (pid: pid_t, bundleID: String?)? {
+        if let known = identities[object] { return known }
+        guard let pid = try? object.read(kAudioProcessPropertyPID, as: pid_t.self) else { return nil }
+        let bundleID = (try? object.readString(kAudioProcessPropertyBundleID)).flatMap { $0.isEmpty ? nil : $0 }
+        identities[object] = (pid, bundleID)
+        return (pid, bundleID)
     }
 
     // one pending refresh for the earliest linger expiry, so rows drop on time w/o polling
