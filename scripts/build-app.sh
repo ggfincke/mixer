@@ -14,9 +14,9 @@ bin="$(swift build -c release --show-bin-path)"
 # now-playing info comes from the vendored mediaremote-adapter (git submodule), built out of tree
 adapter_src="$root/Vendor/mediaremote-adapter"
 adapter_build="$root/build/adapter"
-if [[ ! -f "$adapter_src/CMakeLists.txt" ]]; then
-    git -C "$root" submodule update --init Vendor/mediaremote-adapter
-fi
+# always move the checkout to the recorded commit so a stale adapter never ships; git only fetches when
+# that commit is missing locally, so this still works offline
+git -C "$root" submodule update --init Vendor/mediaremote-adapter
 cmake -S "$adapter_src" -B "$adapter_build" -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build "$adapter_build" --target MediaRemoteAdapter >/dev/null
 
@@ -32,15 +32,17 @@ cp -R Extension "$app/Contents/Resources/Extension"
 
 # a stable identity keeps the audio-capture grant across rebuilds; ad-hoc signing re-prompts every build
 identity="${MIXER_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk -F'"' '/Apple Development/ { print $2; exit }')}"
-codesign --force --sign "${identity:--}" "$app/Contents/Resources/MediaRemoteAdapter.framework"
-codesign --force --sign "${identity:--}" "$app/Contents/MacOS/MixerBrowserHost"
-codesign --force --sign "${identity:--}" "$app"
+# hardened runtime blocks DYLD_INSERT_LIBRARIES & task-port injection, so other code can't borrow the grant
+codesign --force --options runtime --sign "${identity:--}" "$app/Contents/Resources/MediaRemoteAdapter.framework"
+codesign --force --options runtime --sign "${identity:--}" "$app/Contents/MacOS/MixerBrowserHost"
+codesign --force --options runtime --sign "${identity:--}" "$app"
 echo "built $app (signed: ${identity:-ad-hoc})"
 
 if [[ "${1:-}" == "--install" ]]; then
-    pkill -x Mixer || true
+    # only this user's Mixer; a bare name match would also hit another login's copy
+    pkill -u "$(id -u)" -x Mixer || true
     # launching before the old instance exits fails w/ LaunchServices error -600
-    while pgrep -xq Mixer; do sleep 0.2; done
+    while pgrep -u "$(id -u)" -xq Mixer; do sleep 0.2; done
     rm -rf "$HOME/Applications/Mixer.app"
     mkdir -p "$HOME/Applications"
     cp -R "$app" "$HOME/Applications/Mixer.app"
