@@ -61,16 +61,21 @@ enum BrowserSetup {
         NSWorkspace.shared.activateFileViewerSelecting([extensionURL])
     }
 
-    // chrome derives an unpacked extension's id from the manifest's "key": the first 16 bytes of
-    // sha256(der public key), each nibble mapped onto a-p
+    // the id of the extension bundled w/ the app, from its manifest's key
     private static func extensionID() -> String? {
         guard
             let extensionURL,
             let data = try? Data(contentsOf: extensionURL.appendingPathComponent("manifest.json")),
             let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let key = manifest["key"] as? String,
-            let der = Data(base64Encoded: key)
+            let key = manifest["key"] as? String
         else { return nil }
+        return extensionID(forKey: key)
+    }
+
+    // chrome derives an unpacked extension's id from the manifest's "key": the first 16 bytes of
+    // sha256(der public key), each nibble mapped onto a-p
+    static func extensionID(forKey key: String) -> String? {
+        guard let der = Data(base64Encoded: key) else { return nil }
         let letters = Array("abcdefghijklmnop")
         return SHA256.hash(data: der).prefix(16)
             .map { byte in String([letters[Int(byte >> 4)], letters[Int(byte & 0x0F)]]) }

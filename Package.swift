@@ -11,5 +11,6 @@ let package = Package(
         .target(name: "MixerWire"),
         .executableTarget(name: "Mixer", dependencies: ["MixerWire"]),
         .executableTarget(name: "MixerBrowserHost", dependencies: ["MixerWire"]),
+        .testTarget(name: "MixerTests", dependencies: ["Mixer"]),
     ]
 )

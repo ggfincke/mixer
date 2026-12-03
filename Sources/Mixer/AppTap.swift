@@ -222,7 +222,7 @@ private func ioBlock(skipInputs: Int, gain: GainControl) -> AudioDeviceIOBlock {
 }
 
 // runs on the realtime io thread: no allocation, locks or main-actor access
-private func render(
+func render(
     input: UnsafePointer<AudioBufferList>,
     output: UnsafeMutablePointer<AudioBufferList>,
     skipInputs: Int,
@@ -304,7 +304,7 @@ private func render(
 
 // transparent below the knee, then eases peaks toward full scale instead of hard clipping
 @inline(__always)
-private func softLimit(_ sample: Float) -> Float {
+func softLimit(_ sample: Float) -> Float {
     let knee: Float = 0.8
     let magnitude = abs(sample)
     guard magnitude > knee else { return sample }

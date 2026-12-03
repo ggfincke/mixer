@@ -140,7 +140,8 @@ final class NowPlaying {
         }
     }
 
-    private func apply(_ line: Data) {
+    // merges one stream line into the current item; a full payload replaces it, a diff patches it
+    func apply(_ line: Data) {
         guard
             let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
             let update = message["payload"] as? [String: Any]
