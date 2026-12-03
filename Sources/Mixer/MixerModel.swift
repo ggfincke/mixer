@@ -19,7 +19,8 @@ struct AppSettings: Codable, Equatable {
 // what one app's tap should capture, where it replays & how loud
 private struct TapPlan {
     let target: TapTarget
-    let deviceUID: String
+    // nil is a muted tap, which replays nothing & needs no output
+    let deviceUID: String?
     let gain: Float
 }
 
@@ -148,15 +149,18 @@ final class MixerModel {
         return outputs.defaultUID
     }
 
-    // the tap an app needs: its saved device when connected, otherwise wherever it already plays. nil
-    // when that comes to 100% on its own output, so it plays natively
+    // the tap an app needs: muted, or on its saved device when connected, otherwise wherever it already
+    // plays. nil when that comes to 100% on its own output, so it plays natively
     private func plan(for app: AudioApp) -> TapPlan? {
         let appSettings = settings(for: app)
+        if appSettings.muted {
+            return TapPlan(target: app.tapTarget, deviceUID: nil, gain: 0)
+        }
         guard let native = nativeOutput(of: app) else { return nil }
         let device = appSettings.outputUID.flatMap { outputs.contains(uid: $0) ? $0 : nil } ?? native
         let held = adjusting.contains(app.id) && taps[app.id] != nil
-        guard appSettings.gain != 1 || device != native || held else { return nil }
-        return TapPlan(target: app.tapTarget, deviceUID: device, gain: appSettings.gain)
+        guard appSettings.volume != 1 || device != native || held else { return nil }
+        return TapPlan(target: app.tapTarget, deviceUID: device, gain: appSettings.volume)
     }
 
     private func watchOutputs(of processObjects: Set<AudioObjectID>) {
@@ -202,7 +206,7 @@ final class MixerModel {
         let current = taps[id]
         if let current, current.deviceUID == plan.deviceUID {
             current.gain.set(plan.gain)
-            // same output: repoint the live tap in place rather than build another one
+            // same output (or still muted): repoint the live tap in place rather than build another one
             if current.target == plan.target || (try? current.retarget(plan.target)) != nil { return }
         }
         do {
@@ -210,6 +214,8 @@ final class MixerModel {
             taps[id] = replacement
             tapErrors[id] = nil
             if let current {
+                // fades the outgoing tap out when the app was just muted
+                current.gain.set(plan.gain)
                 retire(current, replacedBy: replacement)
             }
         } catch {

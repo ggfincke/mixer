@@ -1,5 +1,5 @@
 // Sources/Mixer/AppTap.swift
-// one process tap + private aggregate device that replays an app's audio at our gain on a chosen output
+// one process tap that either replays an app's audio at our gain on a chosen output or just mutes it
 
 import CoreAudio
 import Foundation
@@ -36,7 +36,8 @@ final class GainControl: @unchecked Sendable {
 @MainActor
 final class AppTap {
     private(set) var target: TapTarget
-    let deviceUID: String
+    // nil for a muted tap: it silences the app just by existing, w/ no aggregate device or io proc
+    let deviceUID: String?
     let gain: GainControl
 
     // kept so the live tap can be repointed by editing this & setting it again
@@ -45,30 +46,35 @@ final class AppTap {
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
 
-    // true once this tap is what silences the app (its io is running), or it has been stopped; until
-    // then a tap it replaces has to stay up
-    var hasTakenOver: Bool { tapID == kAudioObjectUnknown || gain.hasRendered }
+    // true once this tap is what silences the app (muted, or its io is running), or it has been stopped;
+    // until then a tap it replaces has to stay up
+    var hasTakenOver: Bool { tapID == kAudioObjectUnknown || deviceUID == nil || gain.hasRendered }
 
-    init(target: TapTarget, deviceUID: String, gain initialGain: Float) throws {
+    init(target: TapTarget, deviceUID: String?, gain initialGain: Float) throws {
         self.target = target
         self.deviceUID = deviceUID
         gain = GainControl(initialGain)
-        description = Self.makeDescription(target: target)
+        description = Self.makeDescription(target: target, muted: deviceUID == nil)
         do {
             try check(AudioHardwareCreateProcessTap(description, &tapID), "create process tap")
-            try startPlayback()
+            if let deviceUID {
+                try startPlayback(on: deviceUID)
+            }
         } catch {
             stop()
             throw error
         }
     }
 
-    private static func makeDescription(target: TapTarget) -> CATapDescription {
+    private static func makeDescription(target: TapTarget, muted: Bool) -> CATapDescription {
         let description = CATapDescription(stereoMixdownOfProcesses: [])
         description.name = "Mixer"
+        // * must stay private: coreaudiod destroys a private tap when its owner dies, which is the only
+        // thing that restores a .muted app after a crash. a non-private tap outlives us
         description.isPrivate = true
-        // * mutedWhenTapped silences the app's own output only while we read the tap, so a crash restores it
-        description.muteBehavior = .mutedWhenTapped
+        // * mutedWhenTapped silences the app's own output only while we read the tap, so a crash restores
+        // it. a muted app is never read, so its tap is .muted outright & costs no realtime io
+        description.muteBehavior = muted ? .muted : .mutedWhenTapped
         point(description, at: target)
         return description
     }
@@ -111,7 +117,7 @@ final class AppTap {
     }
 
     // the private aggregate that pairs the tap w/ the output device, plus the io proc that replays it
-    private func startPlayback() throws {
+    private func startPlayback(on deviceUID: String) throws {
         let aggregate: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Mixer",
             kAudioAggregateDeviceUIDKey: OutputDevices.aggregateUIDPrefix + UUID().uuidString,
