@@ -19,7 +19,7 @@ struct MixerView: View {
                     if index > 0 { Divider().padding(.horizontal, 12) }
                     AppRow(model: model, app: app)
                     if model.isExpanded(app) {
-                        ForEach(model.tabs(for: app)) { tab in
+                        ForEach(model.browserTabs.tabs(for: app.id)) { tab in
                             TabRow(model: model, app: app, tab: tab)
                         }
                     }
@@ -30,6 +30,8 @@ struct MixerView: View {
             footer
         }
         .frame(width: 340)
+        .onAppear { model.popoverOpened() }
+        .onDisappear { model.popoverClosed() }
     }
 
     private var footer: some View {
@@ -53,6 +55,9 @@ struct MixerView: View {
                         get: { model.launchAtLogin },
                         set: { model.setLaunchAtLogin($0) }
                     ))
+                    if model.loginItemNeedsApproval {
+                        Text("Needs approval in Login Items settings")
+                    }
                     Divider()
                     Button("Set Up Browser Extension…") { BrowserSetup.install() }
                 } label: {
@@ -74,56 +79,29 @@ private struct AppRow: View {
     let model: MixerModel
     let app: AudioApp
 
-    private var settings: AppSettings { model.settings(for: app) }
-
     var body: some View {
         let media = model.media(for: app)
+        let settings = model.settings(for: app)
         HStack(spacing: 10) {
             artwork(media)
                 .frame(width: 40, height: 40)
 
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 4) {
-                    Text(media?.title ?? app.name)
-                        .font(.headline)
-                        .lineLimit(1)
-                    // browsers w/ the extension connected drop down into their tabs
-                    if !model.tabs(for: app).isEmpty {
-                        Button { model.toggleExpanded(app) } label: {
-                            Image(systemName: model.isExpanded(app) ? "chevron.down" : "chevron.right")
-                                .font(.caption.bold())
-                        }
-                        .buttonStyle(.borderless)
-                        .help(model.isExpanded(app) ? "Hide Tabs" : "Show Tabs")
-                    }
-                }
+                title(media)
                 if let media {
                     Text(media.subtitle ?? app.name)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-
-                HStack(spacing: 6) {
-                    Button {
-                        model.update(app) { $0.muted.toggle() }
-                    } label: {
-                        Image(systemName: settings.muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .frame(width: 18)
-                    }
-                    .buttonStyle(.borderless)
-                    .help(settings.muted ? "Unmute" : "Mute")
-
-                    Slider(value: volume, in: 0 ... 2)
-                        .controlSize(.small)
-                        .disabled(settings.muted)
-
-                    Text("\(Int((settings.volume * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, alignment: .trailing)
-                }
-
+                VolumeControls(
+                    style: .app,
+                    volume: settings.volume,
+                    isMuted: settings.muted,
+                    setVolume: { volume in model.update(app) { $0.volume = volume } },
+                    toggleMute: { model.update(app) { $0.muted.toggle() } },
+                    onEditingChanged: { model.setAdjusting($0, app) }
+                )
                 if let error = model.tapErrors[app.id] {
                     Text(error)
                         .font(.caption2)
@@ -134,24 +112,45 @@ private struct AppRow: View {
 
             VStack(alignment: .trailing, spacing: 6) {
                 if let media {
-                    HStack(spacing: 8) {
-                        Button { model.nowPlaying.send(.togglePlayPause) } label: {
-                            Image(systemName: media.isPlaying ? "pause.fill" : "play.fill")
-                        }
-                        .help(media.isPlaying ? "Pause" : "Play")
-                        Button { model.nowPlaying.send(.nextTrack) } label: {
-                            Image(systemName: "forward.fill")
-                        }
-                        .help("Next")
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.title3)
+                    transport(media)
                 }
-                deviceMenu
+                DeviceMenu(model: model, app: app)
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+    }
+
+    private func title(_ media: NowPlayingInfo?) -> some View {
+        HStack(spacing: 4) {
+            Text(media?.title ?? app.name)
+                .font(.headline)
+                .lineLimit(1)
+            // browsers w/ the extension connected drop down into their tabs
+            if !model.browserTabs.tabs(for: app.id).isEmpty {
+                Button { model.toggleExpanded(app) } label: {
+                    Image(systemName: model.isExpanded(app) ? "chevron.down" : "chevron.right")
+                        .font(.caption.bold())
+                }
+                .buttonStyle(.borderless)
+                .help(model.isExpanded(app) ? "Hide Tabs" : "Show Tabs")
+            }
+        }
+    }
+
+    private func transport(_ media: NowPlayingInfo) -> some View {
+        HStack(spacing: 8) {
+            Button { model.nowPlaying.send(.togglePlayPause) } label: {
+                Image(systemName: media.isPlaying ? "pause.fill" : "play.fill")
+            }
+            .help(media.isPlaying ? "Pause" : "Play")
+            Button { model.nowPlaying.send(.nextTrack) } label: {
+                Image(systemName: "forward.fill")
+            }
+            .help("Next")
+        }
+        .buttonStyle(.borderless)
+        .font(.title3)
     }
 
     // album art w/ the app icon badged in the corner, like the system now playing menu
@@ -185,21 +184,6 @@ private struct AppRow: View {
                 .padding(4)
         }
     }
-
-    // snaps to 100% near the middle so "back to normal" (which drops the tap) is easy to hit
-    private var volume: Binding<Double> {
-        Binding(
-            get: { Double(settings.volume) },
-            set: { value in
-                let snapped = abs(value - 1) < 0.04 ? 1 : value
-                model.update(app) { $0.volume = Float(snapped) }
-            }
-        )
-    }
-
-    private var deviceMenu: some View {
-        DeviceMenu(model: model, app: app)
-    }
 }
 
 // one browser tab under its app row: favicon, title, mute & a 0-100% slider
@@ -216,25 +200,13 @@ private struct TabRow: View {
                 Text(tab.title.isEmpty ? tab.host : tab.title)
                     .font(.subheadline)
                     .lineLimit(1)
-                HStack(spacing: 6) {
-                    Button {
-                        model.setTabMuted(!tab.isMuted, tab: tab, in: app)
-                    } label: {
-                        Image(systemName: tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .frame(width: 18)
-                    }
-                    .buttonStyle(.borderless)
-                    .help(tab.isMuted ? "Unmute Tab" : "Mute Tab")
-
-                    Slider(value: volume, in: 0 ... 1)
-                        .controlSize(.mini)
-                        .disabled(tab.isMuted)
-
-                    Text("\(Int((model.tabVolume(for: tab) * 100).rounded()))%")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 36, alignment: .trailing)
-                }
+                VolumeControls(
+                    style: .tab,
+                    volume: model.tabVolume(for: tab),
+                    isMuted: tab.isMuted,
+                    setVolume: { model.browserTabs.setVolume($0, tab: tab, browser: app.id) },
+                    toggleMute: { model.browserTabs.setMuted(!tab.isMuted, tab: tab, browser: app.id) }
+                )
             }
         }
         .padding(.leading, 62)
@@ -242,23 +214,74 @@ private struct TabRow: View {
         .padding(.vertical, 6)
     }
 
+    // the url is page-controlled, so only https & inline data are ever fetched
     @ViewBuilder
     private var favicon: some View {
-        if let url = tab.favIconURL, url.scheme?.hasPrefix("http") == true || url.scheme == "data" {
+        let globe = Image(systemName: "globe").foregroundStyle(.secondary)
+        if let url = tab.favIconURL, ["https", "data"].contains(url.scheme?.lowercased()) {
             AsyncImage(url: url) { image in
                 image.resizable()
             } placeholder: {
-                Image(systemName: "globe").foregroundStyle(.secondary)
+                globe
             }
         } else {
-            Image(systemName: "globe").foregroundStyle(.secondary)
+            globe
+        }
+    }
+}
+
+// mute button, slider & percent label, shared by app & tab rows
+private struct VolumeControls: View {
+    // what differs between the two kinds of row
+    struct Style {
+        let range: ClosedRange<Double>
+        // a value the slider sticks to when dragged close; 100% for apps, since that's what drops the tap
+        let snapPoint: Double?
+        let sliderSize: ControlSize
+        let muteHelp: String
+        let unmuteHelp: String
+
+        static let app = Style(range: 0 ... 2, snapPoint: 1, sliderSize: .small, muteHelp: "Mute", unmuteHelp: "Unmute")
+        static let tab = Style(range: 0 ... 1, snapPoint: nil, sliderSize: .mini, muteHelp: "Mute Tab", unmuteHelp: "Unmute Tab")
+    }
+
+    let style: Style
+    let volume: Float
+    let isMuted: Bool
+    let setVolume: (Float) -> Void
+    let toggleMute: () -> Void
+    var onEditingChanged: (Bool) -> Void = { _ in }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: toggleMute) {
+                Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .frame(width: 18)
+            }
+            .buttonStyle(.borderless)
+            .help(isMuted ? style.unmuteHelp : style.muteHelp)
+
+            Slider(value: snappedVolume, in: style.range, onEditingChanged: onEditingChanged)
+                .controlSize(style.sliderSize)
+                .disabled(isMuted)
+
+            Text("\(Int((volume * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 36, alignment: .trailing)
         }
     }
 
-    private var volume: Binding<Double> {
+    private var snappedVolume: Binding<Double> {
         Binding(
-            get: { Double(model.tabVolume(for: tab)) },
-            set: { model.setTabVolume(Float($0), tab: tab, in: app) }
+            get: { Double(volume) },
+            set: { value in
+                if let snapPoint = style.snapPoint, abs(value - snapPoint) < 0.04 {
+                    setVolume(Float(snapPoint))
+                } else {
+                    setVolume(Float(value))
+                }
+            }
         )
     }
 }
