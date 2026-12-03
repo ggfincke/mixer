@@ -3,6 +3,7 @@
   "name": "Mixer",
   "version": "0.1.0",
   "description": "Reports audible tabs to the Mixer menu bar app and applies its per-tab mute and volume.",
+  "minimum_chrome_version": "111",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnELaM9Ec/Ny2jjim6owlDwgn3uqoUvSL7wYdXvLLkxTpQwDQdbp4H+2owFkab5mpbze4iycA+4GzHST6fTajmD2bc2f7EmW6dFHB3+nOxSs7xdBrCNNp8agdERtBNBUypEGbLY47fqsY6TGvJQwAsBuXSRCiwblZEriMbDY3j9Ph2CN1G4YNWrvN6jR8tQzjT2XynkRb5DJD13spumVv5w+edL7ZVlw3Ag6H9QC7YAMg3/YV5+jvmtfkQDNi8+df+7QwT8LAH5MXTpTG9VrtrMP8Vd7C711vndO/hj3Y/aaWCsXAUI97hT4FsaiZC4tMEm/epT7lLGdIthlfE5lt+wIDAQAB",
   "permissions": ["tabs", "nativeMessaging", "scripting", "storage", "alarms", "webNavigation"],
   "host_permissions": ["<all_urls>"],
@@ -13,6 +14,7 @@
       "js": ["inject.js"],
       "run_at": "document_start",
       "all_frames": true,
+      "match_origin_as_fallback": true,
       "world": "MAIN"
     }
   ]
