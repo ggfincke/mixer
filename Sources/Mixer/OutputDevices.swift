@@ -4,7 +4,7 @@
 import CoreAudio
 import Observation
 
-struct OutputDevice: Identifiable, Hashable {
+struct OutputDevice: Identifiable, Equatable {
     let uid: String
     let name: String
 

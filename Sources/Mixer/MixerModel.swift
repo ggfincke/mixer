@@ -39,7 +39,7 @@ final class MixerModel {
     private(set) var settings: [String: AppSettings]
     // browser rows whose tab list is open
     private(set) var expandedBrowsers: Set<String> = []
-    private(set) var loginItemStatus = SMAppService.mainApp.status
+    private var loginItemStatus = SMAppService.mainApp.status
     private(set) var permissionDenied = false
     private(set) var tapErrors: [String: String] = [:]
     // rows kept listed while the popover is open, so one doesn't vanish under the cursor when its last
@@ -82,7 +82,7 @@ final class MixerModel {
         let media = nowPlaying.info
         return processes.apps.filter {
             $0.isPlaying || media?.belongs(to: $0) == true || settings[$0.id] != nil
-                || !tabs(for: $0).isEmpty || pinnedRows?.contains($0.id) == true
+                || !browserTabs.tabs(for: $0.id).isEmpty || pinnedRows?.contains($0.id) == true
         }
     }
 
@@ -109,10 +109,6 @@ final class MixerModel {
         nowPlaying.info.flatMap { $0.belongs(to: app) ? $0 : nil }
     }
 
-    func tabs(for app: AudioApp) -> [BrowserTab] {
-        browserTabs.tabs(for: app.id)
-    }
-
     func isExpanded(_ app: AudioApp) -> Bool {
         expandedBrowsers.contains(app.id)
     }
@@ -127,14 +123,6 @@ final class MixerModel {
     // trip. pages w/o a host (file:, data:, blob:) have no site memory, so theirs is the tab's own
     func tabVolume(for tab: BrowserTab) -> Float {
         tab.host.isEmpty ? tab.volume : browserTabs.volume(forHost: tab.host)
-    }
-
-    func setTabVolume(_ volume: Float, tab: BrowserTab, in app: AudioApp) {
-        browserTabs.setVolume(volume, tab: tab, browser: app.id)
-    }
-
-    func setTabMuted(_ muted: Bool, tab: BrowserTab, in app: AudioApp) {
-        browserTabs.setMuted(muted, tab: tab, browser: app.id)
     }
 
     func settings(for app: AudioApp) -> AppSettings {
@@ -189,7 +177,11 @@ final class MixerModel {
 
     // registered counts as on even while macOS still wants the user to approve it
     var launchAtLogin: Bool {
-        loginItemStatus == .enabled || loginItemStatus == .requiresApproval
+        loginItemStatus == .enabled || loginItemNeedsApproval
+    }
+
+    var loginItemNeedsApproval: Bool {
+        loginItemStatus == .requiresApproval
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
