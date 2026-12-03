@@ -35,6 +35,18 @@ final class OutputDevices {
         devices.contains { $0.uid == uid }
     }
 
+    // the listed output these processes are playing to right now, or nil while they're idle; the default
+    // wins when several are in use, & our own aggregates never count because they're never listed
+    func outputInUse(by processObjects: [AudioObjectID]) -> String? {
+        var inUse = Set<String>()
+        for object in processObjects {
+            let ids = (try? object.readObjectIDs(kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput)) ?? []
+            inUse.formUnion(ids.compactMap { try? $0.readString(kAudioDevicePropertyDeviceUID) })
+        }
+        if let defaultUID, inUse.contains(defaultUID) { return defaultUID }
+        return devices.first { inUse.contains($0.uid) }?.uid
+    }
+
     private func refresh() {
         let ids = (try? AudioObjectID.system.readObjectIDs(kAudioHardwarePropertyDevices)) ?? []
         let found = ids.compactMap { id -> OutputDevice? in

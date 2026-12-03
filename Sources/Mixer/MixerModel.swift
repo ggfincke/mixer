@@ -32,6 +32,11 @@ final class MixerModel {
     private(set) var tapErrors: [String: String] = [:]
 
     @ObservationIgnored private var taps: [String: AppTap] = [:]
+    // app id -> the non-default output its processes were last seen on (a device picked inside the app);
+    // remembered because an idle process reports no device at all
+    @ObservationIgnored private var ownOutputs: [String: String] = [:]
+    // one per process of every app w/ settings: an app that moves outputs on its own has to be replanned
+    @ObservationIgnored private var outputListeners: [AudioObjectID: PropertyListener] = [:]
     @ObservationIgnored private var requestingPermission = false
 
     private static let settingsKey = "appSettings"
@@ -112,22 +117,47 @@ final class MixerModel {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    // the output an app should play to: its saved device when connected, otherwise the default
-    private func resolvedOutput(for settings: AppSettings) -> String? {
-        if let uid = settings.outputUID, outputs.contains(uid: uid) { return uid }
+    // where an app plays w/o us: the device its processes picked themselves, otherwise the default
+    private func nativeOutput(of app: AudioApp) -> String? {
+        if let inUse = outputs.outputInUse(by: app.processObjects) {
+            ownOutputs[app.id] = inUse == outputs.defaultUID ? nil : inUse
+        }
+        if let own = ownOutputs[app.id], outputs.contains(uid: own) { return own }
         return outputs.defaultUID
     }
 
-    // * an app only gets a tap while it differs from "100% on the default output"; untouched apps play natively
+    // the output an app should play to (its saved device when connected, otherwise wherever it already
+    // plays), or nil when that's 100% on its own output & it needs no tap
+    private func tapOutput(for app: AudioApp, _ appSettings: AppSettings) -> String? {
+        guard let native = nativeOutput(of: app) else { return nil }
+        let device = appSettings.outputUID.flatMap { outputs.contains(uid: $0) ? $0 : nil } ?? native
+        return appSettings.gain != 1 || device != native ? device : nil
+    }
+
+    private func watchOutputs(of processObjects: Set<AudioObjectID>) {
+        outputListeners = outputListeners.filter { processObjects.contains($0.key) }
+        for object in processObjects where outputListeners[object] == nil {
+            outputListeners[object] = PropertyListener(
+                object, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput
+            ) { [weak self] in self?.reconcile() }
+        }
+    }
+
+    // * an app only gets a tap while it differs from "100% on the output it already plays to"; untouched
+    // apps are skipped outright & play natively
     private func reconcile() {
         var wanted: [(AudioApp, AppSettings, String)] = []
+        var watched = Set<AudioObjectID>()
         for app in processes.apps {
-            let appSettings = settings(for: app)
-            guard let device = resolvedOutput(for: appSettings) else { continue }
-            if appSettings.gain != 1 || device != outputs.defaultUID {
+            guard let appSettings = settings[app.id] else { continue }
+            watched.formUnion(app.processObjects)
+            if let device = tapOutput(for: app, appSettings) {
                 wanted.append((app, appSettings, device))
             }
         }
+        watchOutputs(of: watched)
+        let liveIDs = Set(processes.apps.map(\.id))
+        ownOutputs = ownOutputs.filter { liveIDs.contains($0.key) }
 
         if !wanted.isEmpty, !ensurePermission() {
             wanted = []
