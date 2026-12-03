@@ -28,14 +28,19 @@ final class NowPlaying {
     enum Command: Int {
         case togglePlayPause = 2
         case nextTrack = 4
-        case previousTrack = 5
     }
+
+    private static let initialRestartDelay: TimeInterval = 2
+    private static let maxRestartDelay: TimeInterval = 60
 
     @ObservationIgnored private var process: Process?
     @ObservationIgnored private var pending = Data()
     // merged stream state; the adapter sends diffs after the first full payload
     @ObservationIgnored private var payload: [String: Any] = [:]
     @ObservationIgnored private var artwork: NSImage?
+    // wait before the next relaunch; doubles per exit up to the cap so a broken adapter can't relaunch in
+    // a tight loop, & resets once a run produces output
+    @ObservationIgnored private var restartDelay = NowPlaying.initialRestartDelay
 
     private let adapter: (script: String, framework: String)? = {
         guard let resources = Bundle.main.resourceURL else { return nil }
@@ -48,21 +53,31 @@ final class NowPlaying {
 
     init() {
         start()
+        // w/o this the child lingers after quit until its next write to the closed pipe
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stop() }
+        }
     }
 
     func send(_ command: Command) {
-        guard let adapter else { return }
+        try? adapterProcess(["send", String(command.rawValue)])?.run()
+    }
+
+    /// Builds a perl invocation of the adapter with the given trailing arguments, or nil when it isn't bundled.
+    private func adapterProcess(_ arguments: [String]) -> Process? {
+        guard let adapter else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        process.arguments = [adapter.script, adapter.framework, "send", String(command.rawValue)]
-        try? process.run()
+        process.arguments = [adapter.script, adapter.framework] + arguments
+        // * minimal environment: an inherited PERL5LIB or PERL5OPT would load arbitrary code into the child
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": NSHomeDirectory()]
+        return process
     }
 
     private func start() {
-        guard let adapter else { return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        process.arguments = [adapter.script, adapter.framework, "stream", "--debounce=100"]
+        guard let process = adapterProcess(["stream", "--debounce=100"]) else { return }
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -70,31 +85,53 @@ final class NowPlaying {
         // main queue (not a Task) keeps chunks in order
         output.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            // ! empty data means EOF, & the handler keeps firing on a closed pipe until it is cleared
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.consume(data) } }
         }
         process.terminationHandler = { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated { self?.restart() } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.adapterExited() } }
         }
 
         do {
             try process.run()
             self.process = process
         } catch {
-            NSLog("Mixer: now playing adapter failed to launch: \(error)")
+            NSLog("%@", "Mixer: now playing adapter failed to launch: \(error)")
         }
     }
 
-    private func restart() {
+    // clears the dead run's state right away so the card doesn't show a stale track through the backoff,
+    // then relaunches after the current delay
+    private func adapterExited() {
         process?.standardOutput.flatMap { $0 as? Pipe }?.fileHandleForReading.readabilityHandler = nil
         process = nil
         pending.removeAll()
         payload.removeAll()
         artwork = nil
         info = nil
-        start()
+
+        let delay = restartDelay
+        restartDelay = min(restartDelay * 2, Self.maxRestartDelay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            MainActor.assumeIsolated { self?.start() }
+        }
+    }
+
+    private func stop() {
+        // dropped first so the exit doesn't schedule a relaunch
+        process?.terminationHandler = nil
+        process?.terminate()
+        process = nil
     }
 
     private func consume(_ data: Data) {
+        // a chunk can still be queued behind the exit of the run that wrote it
+        guard process != nil else { return }
+        restartDelay = Self.initialRestartDelay
         pending.append(data)
         while let newline = pending.firstIndex(of: UInt8(ascii: "\n")) {
             let line = pending[pending.startIndex ..< newline]
