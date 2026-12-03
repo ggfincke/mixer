@@ -30,6 +30,8 @@ struct MixerView: View {
             footer
         }
         .frame(width: 340)
+        .onAppear { model.popoverOpened() }
+        .onDisappear { model.popoverClosed() }
     }
 
     private var footer: some View {
@@ -53,6 +55,9 @@ struct MixerView: View {
                         get: { model.launchAtLogin },
                         set: { model.setLaunchAtLogin($0) }
                     ))
+                    if model.loginItemStatus == .requiresApproval {
+                        Text("Needs approval in Login Items settings")
+                    }
                     Divider()
                     Button("Set Up Browser Extension…") { BrowserSetup.install() }
                 } label: {
@@ -244,7 +249,7 @@ private struct TabRow: View {
 
     @ViewBuilder
     private var favicon: some View {
-        if let url = tab.favIconURL, url.scheme?.hasPrefix("http") == true || url.scheme == "data" {
+        if let url = tab.favIconURL, ["https", "data"].contains(url.scheme?.lowercased()) {
             AsyncImage(url: url) { image in
                 image.resizable()
             } placeholder: {

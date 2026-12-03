@@ -22,6 +22,10 @@ private struct TapPlan {
     // nil is a muted tap, which replays nothing & needs no output
     let deviceUID: String?
     let gain: Float
+
+    func hasSameRoute(as other: TapPlan) -> Bool {
+        target == other.target && deviceUID == other.deviceUID
+    }
 }
 
 @MainActor
@@ -35,9 +39,12 @@ final class MixerModel {
     private(set) var settings: [String: AppSettings]
     // browser rows whose tab list is open
     private(set) var expandedBrowsers: Set<String> = []
-    private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
+    private(set) var loginItemStatus = SMAppService.mainApp.status
     private(set) var permissionDenied = false
     private(set) var tapErrors: [String: String] = [:]
+    // rows kept listed while the popover is open, so one doesn't vanish under the cursor when its last
+    // reason to show (a non-default setting) goes away; nil while the popover is closed
+    private var pinnedRows: Set<String>?
 
     @ObservationIgnored private var taps: [String: AppTap] = [:]
     // app id -> the non-default output its processes were last seen on (a device picked inside the app);
@@ -47,7 +54,11 @@ final class MixerModel {
     @ObservationIgnored private var outputListeners: [AudioObjectID: PropertyListener] = [:]
     // apps whose slider is mid-drag
     @ObservationIgnored private var adjusting: Set<String> = []
+    // app id -> the plan whose tap last threw; not retried until it changes or the user touches the row
+    @ObservationIgnored private var failedPlans: [String: TapPlan] = [:]
     @ObservationIgnored private var requestingPermission = false
+    // the system prompt is asked for once per launch, whatever it answers
+    @ObservationIgnored private var permissionRequestAnswered = false
     @ObservationIgnored private var permissionGranted = false
 
     private static let settingsKey = "appSettings"
@@ -56,21 +67,42 @@ final class MixerModel {
     private static let handoverPolls = 200
 
     init() {
-        settings = UserDefaults.standard.data(forKey: Self.settingsKey)
+        let stored = UserDefaults.standard.data(forKey: Self.settingsKey)
             .flatMap { try? JSONDecoder().decode([String: AppSettings].self, from: $0) } ?? [:]
+        settings = stored.filter { !Self.isEphemeral($0.key) }
         processes.onChange = { [weak self] in self?.reconcile() }
         outputs.onChange = { [weak self] in self?.reconcile() }
         reconcile()
     }
 
     // playing apps (incl. the linger window), the now-playing app while paused so it can be resumed from
-    // here, any app w/ non-default settings so a muted app can be unmuted after it goes quiet, & browsers
-    // whose extension still lists tabs (e.g. one we muted)
+    // here, any app w/ non-default settings so a muted app can be unmuted after it goes quiet, browsers
+    // whose extension still lists tabs (e.g. one we muted), & rows pinned while the popover is open
     var visibleApps: [AudioApp] {
         let media = nowPlaying.info
         return processes.apps.filter {
-            $0.isPlaying || media?.belongs(to: $0) == true || settings[$0.id] != nil || !tabs(for: $0).isEmpty
+            $0.isPlaying || media?.belongs(to: $0) == true || settings[$0.id] != nil
+                || !tabs(for: $0).isEmpty || pinnedRows?.contains($0.id) == true
         }
+    }
+
+    // pins the rows on screen & refreshes state that can change behind our back in system settings
+    func popoverOpened() {
+        pinnedRows = nil
+        pinnedRows = Set(visibleApps.map(\.id))
+        loginItemStatus = SMAppService.mainApp.status
+        if permissionDenied {
+            recheckPermission()
+        }
+    }
+
+    func popoverClosed() {
+        pinnedRows = nil
+        // a drag cut off by the popover closing never reports its end
+        guard !adjusting.isEmpty else { return }
+        adjusting = []
+        saveSettings()
+        reconcile()
     }
 
     func media(for app: AudioApp) -> NowPlayingInfo? {
@@ -91,9 +123,10 @@ final class MixerModel {
         }
     }
 
-    // the slider reads site memory rather than the tab's reported multiplier so it doesn't lag a round trip
+    // the slider reads site memory rather than the tab's reported multiplier so it doesn't lag a round
+    // trip. pages w/o a host (file:, data:, blob:) have no site memory, so theirs is the tab's own
     func tabVolume(for tab: BrowserTab) -> Float {
-        browserTabs.volume(forHost: tab.host)
+        tab.host.isEmpty ? tab.volume : browserTabs.volume(forHost: tab.host)
     }
 
     func setTabVolume(_ volume: Float, tab: BrowserTab, in app: AudioApp) {
@@ -112,8 +145,11 @@ final class MixerModel {
         let old = settings(for: app)
         var updated = old
         change(&updated)
-        guard updated != old else { return }
+        // touching a row is the cue to retry a tap that failed
+        let retry = failedPlans.removeValue(forKey: app.id) != nil
+        guard updated != old || retry else { return }
         settings[app.id] = updated.isDefault ? nil : updated
+        pinnedRows?.insert(app.id)
         let isDragging = adjusting.contains(app.id)
         if !isDragging {
             saveSettings()
@@ -139,9 +175,21 @@ final class MixerModel {
     }
 
     private func saveSettings() {
-        if let data = try? JSONEncoder().encode(settings) {
+        let durable = settings.filter { !Self.isEphemeral($0.key) }
+        if let data = try? JSONEncoder().encode(durable) {
             UserDefaults.standard.set(data, forKey: Self.settingsKey)
         }
+    }
+
+    // a "pid:<n>" id names one process, not an app: its settings live in memory only & die w/ the
+    // process, since the pid can come back as something unrelated
+    private static func isEphemeral(_ id: String) -> Bool {
+        id.hasPrefix("pid:")
+    }
+
+    // registered counts as on even while macOS still wants the user to approve it
+    var launchAtLogin: Bool {
+        loginItemStatus == .enabled || loginItemStatus == .requiresApproval
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -152,9 +200,9 @@ final class MixerModel {
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            NSLog("Mixer: launch at login change failed: \(error)")
+            NSLog("%@", "Mixer: launch at login change failed: \(error)")
         }
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        loginItemStatus = SMAppService.mainApp.status
     }
 
     // where an app plays w/o us: the device its processes picked themselves, otherwise the default
@@ -173,8 +221,10 @@ final class MixerModel {
         if appSettings.muted {
             return TapPlan(target: app.tapTarget, deviceUID: nil, gain: 0)
         }
-        guard let native = nativeOutput(of: app) else { return nil }
-        let device = appSettings.outputUID.flatMap { outputs.contains(uid: $0) ? $0 : nil } ?? native
+        let native = nativeOutput(of: app)
+        let saved = appSettings.outputUID.flatMap { outputs.contains(uid: $0) ? $0 : nil }
+        guard let device = saved ?? native else { return nil }
+        // a tap whose slider is mid-drag stays up even at 100%
         let held = adjusting.contains(app.id) && taps[app.id] != nil
         guard appSettings.volume != 1 || device != native || held else { return nil }
         return TapPlan(target: app.tapTarget, deviceUID: device, gain: appSettings.volume)
@@ -199,8 +249,7 @@ final class MixerModel {
             plans[app.id] = plan(for: app)
         }
         watchOutputs(of: watched)
-        let liveIDs = Set(processes.apps.map(\.id))
-        ownOutputs = ownOutputs.filter { liveIDs.contains($0.key) }
+        forgetGoneApps()
 
         if !plans.isEmpty, !ensurePermission() {
             plans = [:]
@@ -216,6 +265,15 @@ final class MixerModel {
         for id in tapErrors.keys where plans[id] == nil {
             tapErrors[id] = nil
         }
+        failedPlans = failedPlans.filter { plans[$0.key] != nil }
+    }
+
+    private func forgetGoneApps() {
+        let liveIDs = Set(processes.apps.map(\.id))
+        ownOutputs = ownOutputs.filter { liveIDs.contains($0.key) }
+        for id in settings.keys where Self.isEphemeral(id) && !liveIDs.contains(id) {
+            settings[id] = nil
+        }
     }
 
     // moves one app's tap onto its plan w/o the app ever playing untapped (i.e. at 100%) in between
@@ -226,10 +284,14 @@ final class MixerModel {
             // same output (or still muted): repoint the live tap in place rather than build another one
             if current.target == plan.target || (try? current.retarget(plan.target)) != nil { return }
         }
+        // a tap that threw is left alone until its target or output changes; each attempt can mute the
+        // app for a moment
+        if let failed = failedPlans[id], failed.hasSameRoute(as: plan) { return }
         do {
             let replacement = try AppTap(target: plan.target, deviceUID: plan.deviceUID, gain: plan.gain)
             taps[id] = replacement
             tapErrors[id] = nil
+            failedPlans[id] = nil
             if let current {
                 // fades the outgoing tap out when the app was just muted
                 current.gain.set(plan.gain)
@@ -239,7 +301,8 @@ final class MixerModel {
             current?.stop()
             taps[id] = nil
             tapErrors[id] = "\(error)"
-            NSLog("Mixer: tap for \(id) failed: \(error)")
+            failedPlans[id] = plan
+            NSLog("%@", "Mixer: tap for \(id) failed: \(error)")
         }
     }
 
@@ -258,7 +321,7 @@ final class MixerModel {
     }
 
     // returns true once audio capture is granted; kicks off the system prompt the first time. a grant is
-    // cached for the life of the process (the status read is an xpc round trip, & a revoke kills taps anyway)
+    // cached for the life of the process because reading the status is an xpc round trip
     private func ensurePermission() -> Bool {
         if permissionGranted { return true }
         switch AudioCapturePermission.status {
@@ -270,11 +333,14 @@ final class MixerModel {
             permissionDenied = true
             return false
         case .unknown:
-            guard !requestingPermission else { return false }
+            // an answer of "no" w/o a prompt leaves the status unknown; asking again on every reconcile
+            // would loop, so the banner's settings button is the way forward from there
+            guard !requestingPermission, !permissionRequestAnswered else { return false }
             requestingPermission = true
             AudioCapturePermission.request { [weak self] granted in
                 guard let self else { return }
                 requestingPermission = false
+                permissionRequestAnswered = true
                 permissionGranted = granted
                 permissionDenied = !granted
                 reconcile()
@@ -283,8 +349,12 @@ final class MixerModel {
         }
     }
 
+    // re-reads the grant; the banner clears as soon as it's there, whether or not any app wants a tap
     func recheckPermission() {
-        permissionGranted = false
+        permissionGranted = AudioCapturePermission.status == .authorized
+        if permissionGranted {
+            permissionDenied = false
+        }
         reconcile()
     }
 }
