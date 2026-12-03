@@ -2,6 +2,7 @@
 // unix socket server fed by the browser extension relay: audible tabs per browser & per-tab commands
 
 import Foundation
+import MixerWire
 import Observation
 
 struct BrowserTab: Identifiable, Equatable {
@@ -33,10 +34,6 @@ final class BrowserTabs {
     private(set) var tabs: [String: [BrowserTab]] = [:]
     // remembered volume per site host; absent means 100%
     private(set) var siteVolumes: [String: Float]
-
-    // * must match socketPath in Sources/MixerBrowserHost/main.swift
-    nonisolated static let socketURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Mixer/browser.sock")
 
     private static let siteVolumesKey = "siteVolumes"
 
@@ -83,23 +80,13 @@ final class BrowserTabs {
     }
 
     private func startListening() {
-        let path = Self.socketURL.path
-        try? FileManager.default.createDirectory(at: Self.socketURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let path = socketURL.path
+        try? FileManager.default.createDirectory(at: socketURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         unlink(path)
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return }
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        let bytes = path.utf8CString
-        guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { return }
-        withUnsafeMutableBytes(of: &address.sun_path) { buffer in
-            bytes.withUnsafeBytes { buffer.copyMemory(from: $0) }
-        }
-        let bound = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
-        }
-        guard bound == 0, Darwin.listen(fd, 4) == 0 else {
+        guard withSocketAddress(path, { bind(fd, $0, $1) }) == 0, Darwin.listen(fd, 4) == 0 else {
             NSLog("Mixer: browser socket failed: \(String(cString: strerror(errno)))")
             close(fd)
             return
@@ -150,9 +137,7 @@ final class BrowserTabs {
     private func receive(_ data: Data, from fd: Int32) {
         guard let client = clients[fd] else { return }
         client.pending.append(data)
-        while let newline = client.pending.firstIndex(of: 0x0A) {
-            let line = client.pending[client.pending.startIndex ..< newline]
-            client.pending.removeSubrange(client.pending.startIndex ... newline)
+        for line in client.pending.popLines() {
             if let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
                 handle(message, from: fd)
             }
@@ -185,15 +170,8 @@ final class BrowserTabs {
 
     private func send(_ message: [String: Any], to fd: Int32) {
         guard let data = try? JSONSerialization.data(withJSONObject: message) else { return }
-        let line = data + Data([0x0A])
-        var offset = 0
-        while offset < line.count {
-            let written = line.withUnsafeBytes { write(fd, $0.baseAddress! + offset, line.count - offset) }
-            guard written > 0 else {
-                remove(fd)
-                return
-            }
-            offset += written
+        if !writeAll(fd, data + Data([0x0A])) {
+            remove(fd)
         }
     }
 }
