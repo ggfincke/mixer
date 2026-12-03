@@ -5,7 +5,7 @@
 const HOST = "com.ggfincke.mixer";
 const SNAPSHOT_DELAY_MS = 100;
 const RETRY_BASE_MS = 5000;
-const RETRY_MAX_MS = 180000;
+const RETRY_MAX_MS = 60000;
 // a relay that can't reach mixer exits at once, so a port that outlives this was a real connection
 const STABLE_CONNECTION_MS = 5000;
 
