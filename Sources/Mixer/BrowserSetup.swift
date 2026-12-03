@@ -5,14 +5,19 @@ import AppKit
 import CryptoKit
 
 enum BrowserSetup {
+    // * must match HOST in Extension/background.js
     static let hostName = "com.ggfincke.mixer"
 
     // chromium browsers' support dirs under ~/Library/Application Support; only existing ones get a manifest
     private static let browserDirs = [
         "Google/Chrome",
+        "Google/Chrome Beta",
+        "Google/Chrome Dev",
         "Google/Chrome Canary",
         "BraveSoftware/Brave-Browser",
         "Microsoft Edge",
+        "Microsoft Edge Beta",
+        "Microsoft Edge Dev",
         "Arc/User Data",
         "Chromium",
         "Vivaldi",
@@ -26,12 +31,11 @@ enum BrowserSetup {
         Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("MixerBrowserHost")
     }
 
-    // idempotent: rerun after moving or reinstalling the app. returns the browser dirs written to
-    @discardableResult
-    static func install() -> [String] {
+    // idempotent: rerun after moving or reinstalling the app
+    static func install() {
         guard let extensionURL, let relayURL, let id = extensionID() else {
             NSLog("Mixer: browser setup skipped, extension or relay missing from the bundle")
-            return []
+            return
         }
         let manifest: [String: Any] = [
             "name": hostName,
@@ -40,10 +44,9 @@ enum BrowserSetup {
             "type": "stdio",
             "allowed_origins": ["chrome-extension://\(id)/"],
         ]
-        guard let data = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys]) else { return [] }
+        guard let data = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys]) else { return }
 
         let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        var written: [String] = []
         for dir in browserDirs {
             let base = support.appendingPathComponent(dir)
             guard FileManager.default.fileExists(atPath: base.path) else { continue }
@@ -51,13 +54,11 @@ enum BrowserSetup {
             do {
                 try FileManager.default.createDirectory(at: hosts, withIntermediateDirectories: true)
                 try data.write(to: hosts.appendingPathComponent(hostName + ".json"))
-                written.append(dir)
             } catch {
-                NSLog("Mixer: couldn't write native messaging manifest for \(dir): \(error)")
+                NSLog("%@", "Mixer: couldn't write native messaging manifest for \(dir): \(error)")
             }
         }
         NSWorkspace.shared.activateFileViewerSelecting([extensionURL])
-        return written
     }
 
     // chrome derives an unpacked extension's id from the manifest's "key": the first 16 bytes of
