@@ -48,6 +48,7 @@ final class MixerModel {
     // apps whose slider is mid-drag
     @ObservationIgnored private var adjusting: Set<String> = []
     @ObservationIgnored private var requestingPermission = false
+    @ObservationIgnored private var permissionGranted = false
 
     private static let settingsKey = "appSettings"
     // 10 ms each: how long a replaced tap waits for a successor whose io hasn't started, which it won't
@@ -108,22 +109,38 @@ final class MixerModel {
     }
 
     func update(_ app: AudioApp, _ change: (inout AppSettings) -> Void) {
-        var updated = settings(for: app)
+        let old = settings(for: app)
+        var updated = old
         change(&updated)
+        guard updated != old else { return }
         settings[app.id] = updated.isDefault ? nil : updated
-        if let data = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(data, forKey: Self.settingsKey)
+        let isDragging = adjusting.contains(app.id)
+        if !isDragging {
+            saveSettings()
         }
-        reconcile()
+        // a volume-only change on a tap that stays up just moves its gain; anything else is replanned
+        let volumeOnly = updated.muted == old.muted && updated.outputUID == old.outputUID
+        if volumeOnly, isDragging || updated.volume != 1, let tap = taps[app.id], tap.deviceUID != nil {
+            tap.gain.set(updated.volume)
+        } else {
+            reconcile()
+        }
     }
 
     // a slider drag in progress keeps its tap through the 100% snap, where it would otherwise be dropped
-    // & rebuilt a moment later
+    // & rebuilt a moment later, & writes settings once when it ends rather than on every tick
     func setAdjusting(_ isAdjusting: Bool, _ app: AudioApp) {
         if isAdjusting {
             adjusting.insert(app.id)
         } else if adjusting.remove(app.id) != nil {
+            saveSettings()
             reconcile()
+        }
+    }
+
+    private func saveSettings() {
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: Self.settingsKey)
         }
     }
 
@@ -240,10 +257,13 @@ final class MixerModel {
         }
     }
 
-    // returns true once audio capture is granted; kicks off the system prompt the first time
+    // returns true once audio capture is granted; kicks off the system prompt the first time. a grant is
+    // cached for the life of the process (the status read is an xpc round trip, & a revoke kills taps anyway)
     private func ensurePermission() -> Bool {
+        if permissionGranted { return true }
         switch AudioCapturePermission.status {
         case .authorized:
+            permissionGranted = true
             permissionDenied = false
             return true
         case .denied:
@@ -255,6 +275,7 @@ final class MixerModel {
             AudioCapturePermission.request { [weak self] granted in
                 guard let self else { return }
                 requestingPermission = false
+                permissionGranted = granted
                 permissionDenied = !granted
                 reconcile()
             }
@@ -263,6 +284,7 @@ final class MixerModel {
     }
 
     func recheckPermission() {
+        permissionGranted = false
         reconcile()
     }
 }
