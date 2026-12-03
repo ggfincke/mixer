@@ -33,6 +33,22 @@ struct AudioApp: Identifiable {
         }
         return .processes(processObjects)
     }
+
+    /// Adds one of the app's process objects.
+    ///
+    /// Its bundle id joins the bundle-id tap only when the owner may claim ids at all and the id is the
+    /// app's own or a helper under it; any other process forces a process-list tap.
+    mutating func add(_ object: AudioObjectID, bundleID: String?, isRunning: Bool, claimsBundleIDs: Bool) {
+        processObjects.append(object)
+        isPlaying = isPlaying || isRunning
+        // an electron app shipping the stock com.github.Electron.helper id lands in the else on purpose: that
+        // id is shared across apps, so tapping it would capture all of them
+        if claimsBundleIDs, let bundleID, bundleID == id || bundleID.hasPrefix(id + ".") {
+            ownedBundleIDs?.insert(bundleID)
+        } else {
+            ownedBundleIDs = nil
+        }
+    }
 }
 
 @MainActor
@@ -118,15 +134,7 @@ final class AudioProcessMonitor {
             let running = ((try? object.read(kAudioProcessPropertyIsRunningOutput, as: UInt32.self)) ?? 0) != 0
 
             var app = grouped[owner.id] ?? AudioApp(id: owner.id, name: owner.name, icon: owner.icon, processObjects: [], isPlaying: false)
-            app.processObjects.append(object)
-            app.isPlaying = app.isPlaying || running
-            // an electron app shipping the stock com.github.Electron.helper id lands here on purpose: that id
-            // is shared across apps, so tapping it would capture all of them
-            if owner.claimsBundleIDs, let bundleID, bundleID == owner.id || bundleID.hasPrefix(owner.id + ".") {
-                app.ownedBundleIDs?.insert(bundleID)
-            } else {
-                app.ownedBundleIDs = nil
-            }
+            app.add(object, bundleID: bundleID, isRunning: running, claimsBundleIDs: owner.claimsBundleIDs)
             grouped[owner.id] = app
         }
         owners = owners.filter { seenPIDs.contains($0.key) }

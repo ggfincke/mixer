@@ -17,7 +17,7 @@ struct AppSettings: Codable, Equatable {
 }
 
 // what one app's tap should capture, where it replays & how loud
-private struct TapPlan {
+struct TapPlan: Equatable {
     let target: TapTarget
     // nil is a muted tap, which replays nothing & needs no output
     let deviceUID: String?
@@ -25,6 +25,22 @@ private struct TapPlan {
 
     func hasSameRoute(as other: TapPlan) -> Bool {
         target == other.target && deviceUID == other.deviceUID
+    }
+}
+
+extension TapPlan {
+    /// The tap an app needs: muted, or on its saved output, otherwise wherever it already plays.
+    ///
+    /// Nil when that comes to 100% on the app's own output, so it plays natively. `savedOutput` is the
+    /// user's pick only while that device is connected, & `isHeld` keeps a mid-drag tap up at 100%.
+    init?(settings: AppSettings, target: TapTarget, nativeOutput: String?, savedOutput: String?, isHeld: Bool) {
+        if settings.muted {
+            self.init(target: target, deviceUID: nil, gain: 0)
+            return
+        }
+        guard let device = savedOutput ?? nativeOutput else { return nil }
+        guard settings.volume != 1 || device != nativeOutput || isHeld else { return nil }
+        self.init(target: target, deviceUID: device, gain: settings.volume)
     }
 }
 
@@ -206,20 +222,14 @@ final class MixerModel {
         return outputs.defaultUID
     }
 
-    // the tap an app needs: muted, or on its saved device when connected, otherwise wherever it already
-    // plays. nil when that comes to 100% on its own output, so it plays natively
+    // gathers what an app's plan depends on from the hal & the model's own state
     private func plan(for app: AudioApp) -> TapPlan? {
         let appSettings = settings(for: app)
-        if appSettings.muted {
-            return TapPlan(target: app.tapTarget, deviceUID: nil, gain: 0)
-        }
-        let native = nativeOutput(of: app)
+        // a muted tap needs no output, so the hal isn't asked where the app plays
+        let native = appSettings.muted ? nil : nativeOutput(of: app)
         let saved = appSettings.outputUID.flatMap { outputs.contains(uid: $0) ? $0 : nil }
-        guard let device = saved ?? native else { return nil }
-        // a tap whose slider is mid-drag stays up even at 100%
         let held = adjusting.contains(app.id) && taps[app.id] != nil
-        guard appSettings.volume != 1 || device != native || held else { return nil }
-        return TapPlan(target: app.tapTarget, deviceUID: device, gain: appSettings.volume)
+        return TapPlan(settings: appSettings, target: app.tapTarget, nativeOutput: native, savedOutput: saved, isHeld: held)
     }
 
     private func watchOutputs(of processObjects: Set<AudioObjectID>) {
